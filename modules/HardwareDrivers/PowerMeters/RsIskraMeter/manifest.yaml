@@ -52,6 +52,13 @@ config:
     default: 2000
     minimum: 1000
     maximum: 4000
+  log_interval_min_max:
+    description: >-
+      Log the minimum and maximum of the frequency, the phase voltages and the phase
+      currents of every interval measurement of the meter (60 s by default), as one
+      JSON line per interval at info level.
+    type: boolean
+    default: false
 provides:
   meter:
     description: Implementation of the driver functionality - deprecated.

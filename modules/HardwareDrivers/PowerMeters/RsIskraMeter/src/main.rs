@@ -72,6 +72,90 @@ const LCD_CUSTOM_STRING_REGISTER: u16 = 7063;
 const LCD_CUSTOM_STRING_LABEL_REGISTER: u16 = 7067;
 const LCD_PARAMETERS_REGISTER: u16 = 7062;
 
+/// Input registers 35500-35502, the header of the interval measurements (appendix 9,
+/// "INTERVAL MEASUREMENTS"): the duration of the last interval [s/10], the time since
+/// it ended [s/10] and the interval counter.
+const INTERVAL_HEADER_REGISTER: u16 = 5500;
+/// Input register 35605, the maximum of the last interval, from the frequency on.
+const INTERVAL_MAX_REGISTER: u16 = 5605;
+/// Input register 35705, the minimum of the last interval, from the frequency on.
+const INTERVAL_MIN_REGISTER: u16 = 5705;
+/// The registers from the frequency (35x05) up to I3 (35x30-35x31).
+const INTERVAL_VALUES_LEN: usize = 27;
+
+/// The minimum and maximum which the meter measured during its last interval. The
+/// meter takes them over each interval of holding register 41990 (60 s by default).
+#[derive(everest_serde::Serialize, Debug, PartialEq)]
+#[serde(crate = "everest_serde")]
+struct IntervalMinMax {
+    /// The interval counter of the meter. It wraps at 65535.
+    counter: u16,
+    /// The duration of the interval, in seconds.
+    duration_s: f64,
+    f_min: f64,
+    f_max: f64,
+    u1_min: f64,
+    u1_max: f64,
+    u2_min: f64,
+    u2_max: f64,
+    u3_min: f64,
+    u3_max: f64,
+    i1_min: f64,
+    i1_max: f64,
+    i2_min: f64,
+    i2_max: f64,
+    i3_min: f64,
+    i3_max: f64,
+}
+
+impl IntervalMinMax {
+    /// Decodes the header (35500-35502) and the registers from the frequency to I3 of
+    /// the maximum (35605-35631) and the minimum (35705-35731).
+    fn from_registers(
+        header: [u16; 3],
+        max: [u16; INTERVAL_VALUES_LEN],
+        min: [u16; INTERVAL_VALUES_LEN],
+    ) -> Self {
+        // `offset` counts from the frequency (35x05). Rounded to 3 decimals, so that
+        // the log shows `230.123` rather than `230.12300000000002`.
+        let value = |registers: &[u16; INTERVAL_VALUES_LEN], offset: usize| {
+            let value = from_t5_format([registers[offset], registers[offset + 1]]);
+            (value * 1000.0).round() / 1000.0
+        };
+        Self {
+            counter: header[2],
+            duration_s: f64::from(header[0]) / 10.0,
+            f_min: value(&min, 0),
+            f_max: value(&max, 0),
+            u1_min: value(&min, 2),
+            u1_max: value(&max, 2),
+            u2_min: value(&min, 4),
+            u2_max: value(&max, 4),
+            u3_min: value(&min, 6),
+            u3_max: value(&max, 6),
+            i1_min: value(&min, 21),
+            i1_max: value(&max, 21),
+            i2_min: value(&min, 23),
+            i2_max: value(&max, 23),
+            i3_min: value(&min, 25),
+            i3_max: value(&max, 25),
+        }
+    }
+
+    /// The log line: a JSON object and nothing else, so that log collectors can parse
+    /// it into fields of their own.
+    fn to_log_line(&self) -> Result<String> {
+        #[derive(everest_serde::Serialize)]
+        #[serde(crate = "everest_serde")]
+        struct LogLine<'a> {
+            meter_interval: &'a IntervalMinMax,
+        }
+        Ok(everest_serde_json::to_string(&LogLine {
+            meter_interval: self,
+        })?)
+    }
+}
+
 /// The charging state from register 7000, defined at table 6.
 #[derive(PartialEq, Debug)]
 enum IskraMaterState {
@@ -633,6 +717,27 @@ impl ReadyState {
         Ok(counter(var, exp_register[0]))
     }
 
+    /// Reads the minimum and maximum of the last interval of the meter. Returns `None`
+    /// if that interval is still the one with `last_counter`, which was read already.
+    fn read_new_interval_min_max(
+        &self,
+        last_counter: Option<u16>,
+    ) -> Result<Option<IntervalMinMax>> {
+        let header = self.read_input_registers_fixed::<3>(INTERVAL_HEADER_REGISTER)?;
+        if last_counter == Some(header[2]) {
+            return Ok(None);
+        }
+        let max = self.read_input_registers_fixed::<INTERVAL_VALUES_LEN>(INTERVAL_MAX_REGISTER)?;
+        let min = self.read_input_registers_fixed::<INTERVAL_VALUES_LEN>(INTERVAL_MIN_REGISTER)?;
+        // If the next interval ended while we read, max and min may belong to two
+        // different intervals. Leave them, and read the new interval next time.
+        let header_after = self.read_input_registers_fixed::<3>(INTERVAL_HEADER_REGISTER)?;
+        if header_after[2] != header[2] {
+            return Ok(None);
+        }
+        Ok(Some(IntervalMinMax::from_registers(header, max, min)))
+    }
+
     fn read_meter_value(&self) -> Result<Powermeter> {
         let resp = Powermeter {
             var: Some(ReactivePower {
@@ -957,6 +1062,7 @@ struct IskraMeter {
     state_machine: Mutex<StateMachine>,
     communication_errors_threshold: usize,
     read_meter_values_interval_ms: u64,
+    log_interval_min_max: bool,
 }
 
 impl generated::OnReadySubscriber for IskraMeter {
@@ -999,6 +1105,11 @@ impl generated::OnReadySubscriber for IskraMeter {
         let meter_clone = publishers.meter.clone();
         let main_clone = publishers.main.clone();
         let interval_ms = self.read_meter_values_interval_ms;
+        let log_interval_min_max = self.log_interval_min_max;
+        // The counter of the interval logged last, and whether reading the interval
+        // measurements failed last time.
+        let mut last_interval_counter = None;
+        let mut interval_read_failing = false;
 
         let backoff = ConstantBuilder::default()
             .with_delay(std::time::Duration::from_secs(10))
@@ -1050,6 +1161,28 @@ impl generated::OnReadySubscriber for IskraMeter {
                             &ready_state_clone.label_text,
                         ),
                     };
+                }
+            }
+
+            // Log the minimum and maximum of every interval of the meter once.
+            if log_interval_min_max {
+                match ready_state_clone.read_new_interval_min_max(last_interval_counter) {
+                    Ok(Some(interval)) => {
+                        interval_read_failing = false;
+                        last_interval_counter = Some(interval.counter);
+                        match interval.to_log_line() {
+                            Ok(line) => log::info!("{line}"),
+                            Err(err) => log::warn!("Failed to format {interval:?}: {err:?}"),
+                        }
+                    }
+                    Ok(None) => interval_read_failing = false,
+                    // Warn once per streak of failures, e.g. while the meter is
+                    // unreachable.
+                    Err(err) if !interval_read_failing => {
+                        interval_read_failing = true;
+                        log::warn!("Failed to read the interval measurements: {err:?}");
+                    }
+                    Err(_) => {}
                 }
             }
 
@@ -1141,6 +1274,7 @@ fn main(module: &Module) {
         ))),
         communication_errors_threshold: config.communication_errors_threshold as usize,
         read_meter_values_interval_ms: config.read_meter_values_interval_ms as u64,
+        log_interval_min_max: config.log_interval_min_max,
     });
 
     let _publishers = module.start(class.clone(), class.clone(), class.clone(), class.clone());
@@ -1592,5 +1726,199 @@ mod tests {
         let ready_state = make_ready_state(mock);
         let res = ready_state.write_lcd_text("", "");
         assert!(res.is_ok());
+    }
+
+    const ARBITRARY_REGISTER: u16 = 0xabcd;
+    const ARBITRARY_COUNTER: u16 = 812;
+
+    // Encodes `value` * 10^`exponent` in the T5 format of the meter.
+    fn t5(value: u32, exponent: i8) -> [u16; 2] {
+        [
+            (u16::from(exponent as u8) << 8) | (value >> 16) as u16,
+            value as u16,
+        ]
+    }
+
+    // The registers from the frequency to I3 of a maximum or a minimum, with the
+    // given values and arbitrary content in the registers between them.
+    fn interval_values(
+        f: [u16; 2],
+        u: [[u16; 2]; 3],
+        i: [[u16; 2]; 3],
+    ) -> [u16; INTERVAL_VALUES_LEN] {
+        let mut registers = [ARBITRARY_REGISTER; INTERVAL_VALUES_LEN];
+        for (offset, value) in [
+            (0, f),
+            (2, u[0]),
+            (4, u[1]),
+            (6, u[2]),
+            (21, i[0]),
+            (23, i[1]),
+            (25, i[2]),
+        ] {
+            registers[offset..offset + 2].copy_from_slice(&value);
+        }
+        registers
+    }
+
+    fn interval_max() -> [u16; INTERVAL_VALUES_LEN] {
+        interval_values(
+            t5(50_031, -3),
+            [t5(233_123, -3), t5(2329, -1), t5(23405, -2)],
+            [t5(15_950, -3), t5(16_002, -3), t5(15_871, -3)],
+        )
+    }
+
+    fn interval_min() -> [u16; INTERVAL_VALUES_LEN] {
+        interval_values(
+            t5(49_975, -3),
+            [t5(226_812, -3), t5(2270, -1), t5(20633, -2)],
+            [t5(0, -3), t5(0, -3), t5(0, -3)],
+        )
+    }
+
+    fn input_registers(values: &[u16]) -> generated::types::serial_comm_hub_requests::Result {
+        generated::types::serial_comm_hub_requests::Result {
+            status_code: StatusCodeEnum::Success,
+            value: Some(values.iter().map(|&v| i64::from(v)).collect()),
+        }
+    }
+
+    // The header of the interval measurements: 60.0 s, read 1.2 s after its end.
+    fn interval_header(counter: u16) -> [u16; 3] {
+        [600, 12, counter]
+    }
+
+    #[test]
+    fn interval_min_max__from_registers() {
+        let interval = IntervalMinMax::from_registers(
+            interval_header(ARBITRARY_COUNTER),
+            interval_max(),
+            interval_min(),
+        );
+
+        assert_eq!(
+            interval,
+            IntervalMinMax {
+                counter: ARBITRARY_COUNTER,
+                duration_s: 60.0,
+                f_min: 49.975,
+                f_max: 50.031,
+                u1_min: 226.812,
+                u1_max: 233.123,
+                u2_min: 227.0,
+                u2_max: 232.9,
+                u3_min: 206.33,
+                u3_max: 234.05,
+                i1_min: 0.0,
+                i1_max: 15.95,
+                i2_min: 0.0,
+                i2_max: 16.002,
+                i3_min: 0.0,
+                i3_max: 15.871,
+            }
+        );
+    }
+
+    #[test]
+    fn interval_min_max__to_log_line() {
+        let interval =
+            IntervalMinMax::from_registers(interval_header(812), interval_max(), interval_min());
+
+        let line = interval.to_log_line().unwrap();
+
+        // Log collectors parse the line as JSON only if it is nothing else.
+        assert_eq!(
+            line,
+            concat!(
+                r#"{"meter_interval":{"counter":812,"duration_s":60.0,"#,
+                r#""f_min":49.975,"f_max":50.031,"#,
+                r#""u1_min":226.812,"u1_max":233.123,"u2_min":227.0,"u2_max":232.9,"#,
+                r#""u3_min":206.33,"u3_max":234.05,"#,
+                r#""i1_min":0.0,"i1_max":15.95,"i2_min":0.0,"i2_max":16.002,"#,
+                r#""i3_min":0.0,"i3_max":15.871}}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn ready_state__read_new_interval_min_max__new_interval() {
+        let mut mock = SerialCommunicationHubClientPublisher::default();
+        mock.expect_modbus_read_input_registers()
+            .with(eq(5500), eq(3), eq(1234))
+            .times(2)
+            .returning(|_, _, _| Ok(input_registers(&interval_header(ARBITRARY_COUNTER))));
+        mock.expect_modbus_read_input_registers()
+            .with(eq(5605), eq(27), eq(1234))
+            .times(1)
+            .returning(|_, _, _| Ok(input_registers(&interval_max())));
+        mock.expect_modbus_read_input_registers()
+            .with(eq(5705), eq(27), eq(1234))
+            .times(1)
+            .returning(|_, _, _| Ok(input_registers(&interval_min())));
+        let ready_state = make_ready_state(mock);
+
+        let interval = ready_state
+            .read_new_interval_min_max(Some(ARBITRARY_COUNTER - 1))
+            .unwrap();
+
+        assert_eq!(
+            interval,
+            Some(IntervalMinMax::from_registers(
+                interval_header(ARBITRARY_COUNTER),
+                interval_max(),
+                interval_min()
+            ))
+        );
+    }
+
+    #[test]
+    fn ready_state__read_new_interval_min_max__interval_read_already() {
+        // Reads nothing but the header: the mock fails any other read.
+        let mut mock = SerialCommunicationHubClientPublisher::default();
+        mock.expect_modbus_read_input_registers()
+            .with(eq(5500), eq(3), eq(1234))
+            .times(1)
+            .returning(|_, _, _| Ok(input_registers(&interval_header(ARBITRARY_COUNTER))));
+        let ready_state = make_ready_state(mock);
+
+        let interval = ready_state
+            .read_new_interval_min_max(Some(ARBITRARY_COUNTER))
+            .unwrap();
+
+        assert_eq!(interval, None);
+    }
+
+    #[test]
+    fn ready_state__read_new_interval_min_max__interval_ended_while_reading() {
+        use mockall::Sequence;
+
+        let mut mock = SerialCommunicationHubClientPublisher::default();
+        let mut seq = Sequence::new();
+        mock.expect_modbus_read_input_registers()
+            .with(eq(5500), eq(3), eq(1234))
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _, _| Ok(input_registers(&interval_header(ARBITRARY_COUNTER))));
+        mock.expect_modbus_read_input_registers()
+            .with(eq(5605), eq(27), eq(1234))
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _, _| Ok(input_registers(&interval_max())));
+        mock.expect_modbus_read_input_registers()
+            .with(eq(5705), eq(27), eq(1234))
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _, _| Ok(input_registers(&interval_min())));
+        mock.expect_modbus_read_input_registers()
+            .with(eq(5500), eq(3), eq(1234))
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _, _| Ok(input_registers(&interval_header(ARBITRARY_COUNTER + 1))));
+        let ready_state = make_ready_state(mock);
+
+        let interval = ready_state.read_new_interval_min_max(None).unwrap();
+
+        assert_eq!(interval, None);
     }
 }
